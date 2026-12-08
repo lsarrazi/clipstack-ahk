@@ -4,8 +4,6 @@
 
 stack := []
 stackSequence := -1
-skippedEmptySequence := -1
-copyRevision := 0
 copyGesture := 0
 lastPasted := 0
 OnClipboardChange ClipboardChanged
@@ -15,7 +13,7 @@ try CaptureClipboard(false)
 
 #HotIf NeedsPasteFallback()
 $^v:: {
-    PasteWithScript(true)
+    PasteWithoutPop()
     KeyWait "v"
 }
 #HotIf
@@ -27,35 +25,27 @@ $^v:: {
     KeyWait "v"
 }
 
-$^+v::PasteWithScript(false)
+$^+v::PasteWithoutPop()
 
 NeedsPasteFallback() {
-    global stack, lastPasted, skippedEmptySequence
-    if !stack.Length && !IsObject(lastPasted)
-        return false
-    return ClipboardSequence() = skippedEmptySequence
-        || (!stack.Length && !DllCall("User32\CountClipboardFormats", "UInt"))
+    global stack, lastPasted
+    return !stack.Length && IsObject(lastPasted) && !DllCall("User32\CountClipboardFormats", "UInt")
 }
 
-PasteWithScript(pop) {
-    global stack, stackSequence, lastPasted
+PasteWithoutPop() {
+    global stackSequence, lastPasted
     Critical "On"
     try {
         if NeedsPasteFallback() {
-            entry := stack.Length ? stack[-1] : lastPasted
-            A_Clipboard := entry.data
+            A_Clipboard := lastPasted.data
             stackSequence := ClipboardSequence()
         }
-        sequence := ClipboardSequence()
-        RememberPaste(sequence)
+        RememberPaste(ClipboardSequence())
         SendInput "^v"
-        if pop
-            SetTimer AdvanceStack.Bind(sequence), -100
     } finally {
         Critical "Off"
     }
-    if !pop
-        try ShowStackPreview()
+    try ShowStackPreview()
 }
 
 RememberPaste(sequence) {
@@ -65,17 +55,17 @@ RememberPaste(sequence) {
 }
 
 BeginCopyPreview() {
-    global copyGesture, copyRevision
+    global copyGesture
     if copyGesture
         return
-    copyGesture := {revision: copyRevision, started: A_TickCount, pinned: false, changed: false}
+    copyGesture := {sequence: ClipboardSequence(), started: A_TickCount, pinned: false, changed: false}
     SetTimer WatchCopyPreview, 25
 }
 
 WatchCopyPreview() {
-    global copyGesture, copyRevision
+    global copyGesture
     gesture := copyGesture
-    if copyRevision != gesture.revision
+    if ClipboardSequence() != gesture.sequence
         gesture.changed := true
     if !GetKeyState("Ctrl") || !GetKeyState("c") {
         SetTimer WatchCopyPreview, 0
@@ -100,28 +90,22 @@ ClipboardChanged(dataType) {
 }
 
 CaptureClipboard(show := true) {
-    global stack, stackSequence, skippedEmptySequence, copyRevision
+    global stack, stackSequence
     Critical "On"
     try {
         sequence := ClipboardSequence()
-        if sequence = stackSequence || sequence = skippedEmptySequence
+        if sequence = stackSequence
             return
-        rawText := A_Clipboard
+        preview := ClipboardPreview()
         snapshot := ClipboardAll()
         if snapshot.Size <= 4 || sequence != ClipboardSequence()
             return
-        if IsBlankCopy(snapshot, rawText) {
-            skippedEmptySequence := sequence
-            return
-        }
-        preview := ClipboardPreview(rawText)
         thumbnail := 0
         try thumbnail := CaptureThumbnail()
         if sequence != ClipboardSequence()
             return
         stack.Push({data: snapshot, preview: preview, color: NextStackColor(), thumbnail: thumbnail})
         stackSequence := sequence
-        copyRevision += 1
     } finally {
         Critical "Off"
     }
@@ -152,91 +136,8 @@ ClipboardSequence() {
     return DllCall("User32\GetClipboardSequenceNumber", "UInt")
 }
 
-IsBlankCopy(snapshot, rawText) {
-    if !RegExMatch(rawText, "^\s*$")
-        return false
-
-    static chromiumFormat := DllCall("User32\RegisterClipboardFormatW", "Str", "Chromium Web Custom MIME Data Format", "UInt")
-    static htmlFormat := DllCall("User32\RegisterClipboardFormatW", "Str", "HTML Format", "UInt")
-    static sourceToken := DllCall("User32\RegisterClipboardFormatW", "Str", "Chromium internal source RFH token", "UInt")
-    static sourceUrl := DllCall("User32\RegisterClipboardFormatW", "Str", "Chromium internal source URL", "UInt")
-    hasText := false
-    hasHtml := false
-    emptyEditorSelection := false
-    offset := 0
-    while offset + 8 <= snapshot.Size {
-        formatId := NumGet(snapshot, offset, "UInt")
-        if !formatId
-            break
-        length := NumGet(snapshot, offset + 4, "UInt")
-        offset += 8
-        if length > snapshot.Size - offset
-            return false
-
-        switch formatId {
-            case 1, 7, 13: ; CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT
-                hasText := true
-            case 16, sourceToken, sourceUrl: ; Locale and Chromium provenance
-                offset += length
-                continue
-            case htmlFormat:
-                hasHtml := true
-            case chromiumFormat:
-                emptyEditorSelection := IsBlankVSCodeMetadata(snapshot.Ptr + offset, length, rawText = "")
-                if !emptyEditorSelection
-                    return false
-            default:
-                return false
-        }
-        offset += length
-    }
-    return emptyEditorSelection || (hasText && !hasHtml && rawText = "")
-}
-
-IsBlankVSCodeMetadata(data, size, noText) {
-    ; A Chromium Pickle contains a header, then UTF-16 MIME type and value pairs.
-    if size < 8
-        return false
-    end := 4 + NumGet(data, 0, "UInt")
-    count := NumGet(data, 4, "UInt")
-    if end > size || end < 8 || count > (end - 8) // 8
-        return false
-
-    offset := 8
-    hasEditorMetadata := false
-    fromEmptySelection := false
-    Loop count {
-        key := ReadMetadataString(data, end, &offset)
-        value := ReadMetadataString(data, end, &offset)
-        if !key || !value
-            return false
-        switch key.text {
-            case "vscode-editor-data":
-                hasEditorMetadata := !!RegExMatch(value.text, '"version"\s*:\s*1\b')
-                fromEmptySelection := !!RegExMatch(value.text, '"isFromEmptySelection"\s*:\s*true\b')
-            case "application/vnd.code.copymetadata":
-                continue
-            default:
-                return false
-        }
-    }
-    return hasEditorMetadata && (noText || fromEmptySelection)
-}
-
-ReadMetadataString(data, end, &offset) {
-    if offset + 4 > end
-        return 0
-    length := NumGet(data, offset, "UInt")
-    offset += 4
-    bytes := (2 * length + 3) & ~3
-    if bytes > end - offset
-        return 0
-    text := length ? StrGet(data + offset, length, "UTF-16") : ""
-    offset += bytes
-    return {text: text}
-}
-
-ClipboardPreview(rawText) {
+ClipboardPreview() {
+    rawText := A_Clipboard
     raw := Trim(rawText, "`r`n")
     lines := StrSplit(StrReplace(StrReplace(raw, "`r`n", "`n"), "`r", "`n"), "`n").Length
     text := Trim(RegExReplace(raw, "[\s\x00-\x1F]+", " "))
