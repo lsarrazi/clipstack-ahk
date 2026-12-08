@@ -158,6 +158,8 @@ IsBlankCopy(snapshot, rawText) {
 
     static chromiumFormat := DllCall("User32\RegisterClipboardFormatW", "Str", "Chromium Web Custom MIME Data Format", "UInt")
     static htmlFormat := DllCall("User32\RegisterClipboardFormatW", "Str", "HTML Format", "UInt")
+    static sourceToken := DllCall("User32\RegisterClipboardFormatW", "Str", "Chromium internal source RFH token", "UInt")
+    static sourceUrl := DllCall("User32\RegisterClipboardFormatW", "Str", "Chromium internal source URL", "UInt")
     hasText := false
     hasHtml := false
     emptyEditorSelection := false
@@ -174,7 +176,7 @@ IsBlankCopy(snapshot, rawText) {
         switch formatId {
             case 1, 7, 13: ; CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT
                 hasText := true
-            case 16: ; CF_LOCALE
+            case 16, sourceToken, sourceUrl: ; Locale and Chromium provenance
                 offset += length
                 continue
             case htmlFormat:
@@ -192,20 +194,46 @@ IsBlankCopy(snapshot, rawText) {
 }
 
 IsBlankVSCodeMetadata(data, size, noText) {
-    ; Chromium stores a length-prefixed UTF-16 key and value in a Pickle.
-    static key := "vscode-editor-data"
-    valueLengthOffset := 12 + ((2 * StrLen(key) + 3) & ~3)
-    if size < valueLengthOffset + 4 || NumGet(data, 4, "UInt") != 1
+    ; A Chromium Pickle contains a header, then UTF-16 MIME type and value pairs.
+    if size < 8
         return false
-    if NumGet(data, 8, "UInt") != StrLen(key) || StrGet(data + 12, StrLen(key), "UTF-16") != key
+    end := 4 + NumGet(data, 0, "UInt")
+    count := NumGet(data, 4, "UInt")
+    if end > size || end < 8 || count > (end - 8) // 8
         return false
 
-    valueLength := NumGet(data, valueLengthOffset, "UInt")
-    if !valueLength || valueLength > (size - valueLengthOffset - 4) // 2
-        return false
-    metadata := StrGet(data + valueLengthOffset + 4, valueLength, "UTF-16")
-    return !!RegExMatch(metadata, '"version"\s*:\s*1\b')
-        && (noText || !!RegExMatch(metadata, '"isFromEmptySelection"\s*:\s*true\b'))
+    offset := 8
+    hasEditorMetadata := false
+    fromEmptySelection := false
+    Loop count {
+        key := ReadMetadataString(data, end, &offset)
+        value := ReadMetadataString(data, end, &offset)
+        if !key || !value
+            return false
+        switch key.text {
+            case "vscode-editor-data":
+                hasEditorMetadata := !!RegExMatch(value.text, '"version"\s*:\s*1\b')
+                fromEmptySelection := !!RegExMatch(value.text, '"isFromEmptySelection"\s*:\s*true\b')
+            case "application/vnd.code.copymetadata":
+                continue
+            default:
+                return false
+        }
+    }
+    return hasEditorMetadata && (noText || fromEmptySelection)
+}
+
+ReadMetadataString(data, end, &offset) {
+    if offset + 4 > end
+        return 0
+    length := NumGet(data, offset, "UInt")
+    offset += 4
+    bytes := (2 * length + 3) & ~3
+    if bytes > end - offset
+        return 0
+    text := length ? StrGet(data + offset, length, "UTF-16") : ""
+    offset += bytes
+    return {text: text}
 }
 
 ClipboardPreview(rawText) {
